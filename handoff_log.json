@@ -1,0 +1,68 @@
+[
+  {
+    "timestamp": "2026-05-28T11:56:41.216649",
+    "from_agent": "orchestrator",
+    "to_agent": "parser",
+    "state_before": "file_uploaded",
+    "state_after": "parsing",
+    "payload_summary": "Parsing file: /Users/ahaanshah/Downloads/test_mixed_instruments.xlsx",
+    "token_usage": {}
+  },
+  {
+    "timestamp": "2026-05-28T11:59:47.302736",
+    "from_agent": "parser",
+    "to_agent": "orchestrator",
+    "state_before": "parsing",
+    "state_after": "awaiting_user_confirmation",
+    "payload_summary": "Returned 5 instruments, 6 market data points",
+    "token_usage": {
+      "prompt": 2671,
+      "completion": 628,
+      "calls": 3
+    }
+  },
+  {
+    "timestamp": "2026-05-28T12:01:07.294341",
+    "from_agent": "orchestrator",
+    "to_agent": "pricer",
+    "state_before": "awaiting_user_confirmation",
+    "state_after": "pricing",
+    "payload_summary": "Pricing 2 instruments",
+    "token_usage": {}
+  },
+  {
+    "timestamp": "2026-05-28T12:09:46.663152",
+    "from_agent": "pricer",
+    "to_agent": "orchestrator",
+    "state_before": "pricing",
+    "state_after": "building_report",
+    "payload_summary": "Priced 2 instruments. Warnings: none",
+    "token_usage": {
+      "prompt": 6461,
+      "completion": 1992,
+      "calls": 3
+    }
+  },
+  {
+    "timestamp": "2026-05-28T12:09:46.751389",
+    "from_agent": "orchestrator",
+    "to_agent": "reporter",
+    "state_before": "building_report",
+    "state_after": "building_report",
+    "payload_summary": "Sending completed pricing results for report generation",
+    "token_usage": {}
+  },
+  {
+    "timestamp": "2026-05-28T12:10:12.739005",
+    "from_agent": "reporter",
+    "to_agent": "orchestrator",
+    "state_before": "building_report",
+    "state_after": "complete",
+    "payload_summary": "Generated files: ['outputs/results.xlsx', 'outputs/report.pdf']",
+    "token_usage": {
+      "prompt": 781,
+      "completion": 67,
+      "calls": 2
+    }
+  }
+]

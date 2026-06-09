@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "pricing-agent-multi"
+version = "0.1.0"
+requires-python = ">=3.11"
+description = "Multi-agent IRS pricing prototype"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["multi_agent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

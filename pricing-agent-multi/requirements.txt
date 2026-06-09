@@ -1,0 +1,15 @@
+numpy>=1.26
+scipy>=1.11
+openpyxl>=3.1
+reportlab>=4.0
+requests>=2.31
+python-dateutil>=2.8
+pytest>=7.4
+pytest-cov>=4.1
+langgraph>=0.2.0
+langchain-core>=0.2.0
+langchain-openai>=0.1.0
+langchain-ollama>=0.1.0
+langgraph-checkpoint-sqlite>=0.1.0
+yfinance>=0.2.40
+filelock>=3.13.0
