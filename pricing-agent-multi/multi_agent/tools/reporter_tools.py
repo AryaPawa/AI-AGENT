@@ -12,6 +12,7 @@ import os
 from langchain_core.tools import tool
 
 from io_handlers.excel_writer import write_results
+from io_handlers.ipv_report import generate_ipv_report as _generate_ipv
 from io_handlers.pdf_report import generate_pdf_report as _generate_pdf
 from pricing_lib.curves import Curve
 
@@ -26,6 +27,8 @@ def set_reporter_state(
     curve: Curve,
     skipped_instruments: list[dict] | None = None,
     yfinance_audit_log: list | None = None,
+    counterparty: str = "—",
+    valuation_date: str | None = None,
 ) -> None:
     """Populate the reporter state before running the reporter node."""
     _reporter_state.clear()
@@ -36,6 +39,8 @@ def set_reporter_state(
     _reporter_state["curve"] = curve
     _reporter_state["skipped_instruments"] = skipped_instruments or []
     _reporter_state["yfinance_audit_log"] = yfinance_audit_log or []
+    _reporter_state["counterparty"] = counterparty
+    _reporter_state["valuation_date"] = valuation_date
 
 
 @tool
@@ -101,3 +106,30 @@ def generate_pdf_report(output_path: str) -> dict:
         return {"status": "ok", "path": path}
     except Exception as e:
         return {"error": f"generate_pdf_report failed: {e}"}
+
+
+@tool
+def generate_ipv_report(output_path: str) -> dict:
+    """Generate an EY-style IPV validation report (.docx). Call after write_excel_output.
+
+    Args:
+        output_path: Destination path for the .docx file,
+                     e.g. 'outputs/ipv_validation_report.docx'.
+
+    Returns a dict with 'path' (str) on success, or 'error' on failure.
+    The docx includes a header block, per-instrument trade-details tables,
+    per-risk-measure comparison tables (EY Value populated; Bank Value columns
+    left blank), and a filtered methodology appendix.
+    """
+    try:
+        path = _generate_ipv(
+            output_path=output_path,
+            instruments=_reporter_state["instruments"],
+            pricing_results=_reporter_state["pricing_results"],
+            greeks=_reporter_state["greeks"],
+            counterparty=_reporter_state.get("counterparty", "—"),
+            valuation_date=_reporter_state.get("valuation_date"),
+        )
+        return {"status": "ok", "path": path}
+    except Exception as e:
+        return {"error": f"generate_ipv_report failed: {e}"}

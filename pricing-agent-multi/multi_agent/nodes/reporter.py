@@ -1,7 +1,7 @@
-"""Reporter node — writes Excel and PDF output files.
+"""Reporter node — writes Excel, PDF, and IPV docx output files.
 
-Calls tools directly: always write_excel_output then generate_pdf_report.
-No LLM reasoning needed for a fixed two-step write workflow.
+Calls tools directly in a fixed order: write_excel_output → generate_pdf_report
+→ generate_ipv_report. No LLM reasoning needed for a fixed three-step write workflow.
 """
 
 from __future__ import annotations
@@ -12,10 +12,13 @@ from pricing_lib.curves import bootstrap_yield_curve
 
 from multi_agent.state import PricingState
 from multi_agent.tools.reporter_tools import (
+    generate_ipv_report,
     generate_pdf_report,
     set_reporter_state,
     write_excel_output,
 )
+
+_IPV_OUTPUT_PATH = "outputs/ipv_validation_report.docx"
 
 
 def reporter_node(state: PricingState) -> dict:
@@ -35,9 +38,11 @@ def reporter_node(state: PricingState) -> dict:
         curve=curve,
         skipped_instruments=state.get("skipped_instruments", []),
         yfinance_audit_log=state["market_data"].get("yfinance_audit_log", []),
+        valuation_date=state["market_data"].get("curve_date"),
     )
 
     reports: list[str] = []
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
     excel_result = write_excel_output.invoke({"output_path": state["excel_output_path"]})
     if "path" in excel_result:
@@ -47,7 +52,7 @@ def reporter_node(state: PricingState) -> dict:
             "error": excel_result["error"],
             "handoff_log": state["handoff_log"] + [{
                 "node": "reporter",
-                "timestamp": datetime.datetime.utcnow().isoformat(),
+                "timestamp": now,
                 "summary": f"Excel write failed: {excel_result['error']}",
             }],
         }
@@ -61,17 +66,27 @@ def reporter_node(state: PricingState) -> dict:
             "reports_written": reports,
             "handoff_log": state["handoff_log"] + [{
                 "node": "reporter",
-                "timestamp": datetime.datetime.utcnow().isoformat(),
+                "timestamp": now,
                 "summary": f"PDF write failed: {pdf_result['error']}",
             }],
         }
+
+    ipv_result = generate_ipv_report.invoke({"output_path": _IPV_OUTPUT_PATH})
+    if "path" in ipv_result:
+        reports.append(ipv_result["path"])
+    # IPV failure is non-fatal: log it but don't abort the run
+    ipv_summary = (
+        f"IPV docx failed: {ipv_result['error']}"
+        if "error" in ipv_result
+        else f"Wrote {len(reports)} report files: {reports}"
+    )
 
     return {
         "reports_written": reports,
         "handoff_log": state["handoff_log"] + [{
             "node": "reporter",
-            "timestamp": datetime.datetime.utcnow().isoformat(),
-            "summary": f"Wrote {len(reports)} report files: {reports}",
+            "timestamp": now,
+            "summary": ipv_summary,
         }],
     }
 

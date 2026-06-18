@@ -42,6 +42,14 @@ class PricingState(TypedDict):
     # ── output ───────────────────────────────────────────────────────
     reports_written: list          # paths of files written
 
+    # ── bloomberg market data ingestion (optional) ───────────────────
+    # Path to an analyst-supplied Excel file with market data (any layout).
+    # None if not provided — the ingestion node is a no-op in that case.
+    bloomberg_file_path: Optional[str]
+    # Normalised extraction result from the LLM ingestion node.
+    # Schema: {instrument_type_key: {...}} — see bloomberg_tools.py.
+    bloomberg_market_data: dict
+
     # ── control ──────────────────────────────────────────────────────
     error: Optional[str]
 
@@ -57,6 +65,7 @@ def initial_state(
     file_path: str,
     excel_output: str = "outputs/results.xlsx",
     pdf_output: str = "outputs/report.pdf",
+    bloomberg_file_path: str | None = None,
 ) -> PricingState:
     return PricingState(
         file_path=file_path,
@@ -73,6 +82,8 @@ def initial_state(
         greeks={},
         validation_log=[],
         reports_written=[],
+        bloomberg_file_path=bloomberg_file_path,
+        bloomberg_market_data={},
         error=None,
         handoff_log=[],
         token_usage={},

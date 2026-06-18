@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from langgraph.graph import END, StateGraph
 
+from multi_agent.nodes.bloomberg_ingestion import bloomberg_ingestion_node
 from multi_agent.nodes.builder import builder_node
 from multi_agent.nodes.confirmation import confirmation_node
 from multi_agent.nodes.library_check import library_check_node
@@ -44,17 +45,19 @@ def build_graph(db_path: str = "pricing_jobs.db"):
 
     graph = StateGraph(PricingState)
 
-    graph.add_node("parser",        parser_node)
-    graph.add_node("market_data",   market_data_node)
-    graph.add_node("confirmation",  confirmation_node)
-    graph.add_node("library_check", library_check_node)
-    graph.add_node("builder",       builder_node)
-    graph.add_node("pricer",        pricer_node)
-    graph.add_node("reporter",      reporter_node)
+    graph.add_node("parser",               parser_node)
+    graph.add_node("market_data",          market_data_node)
+    graph.add_node("bloomberg_ingestion",  bloomberg_ingestion_node)
+    graph.add_node("confirmation",         confirmation_node)
+    graph.add_node("library_check",        library_check_node)
+    graph.add_node("builder",              builder_node)
+    graph.add_node("pricer",               pricer_node)
+    graph.add_node("reporter",             reporter_node)
 
     graph.set_entry_point("parser")
-    graph.add_edge("parser",      "market_data")
-    graph.add_edge("market_data", "confirmation")
+    graph.add_edge("parser",              "market_data")
+    graph.add_edge("market_data",         "bloomberg_ingestion")
+    graph.add_edge("bloomberg_ingestion", "confirmation")
 
     graph.add_conditional_edges(
         "confirmation",

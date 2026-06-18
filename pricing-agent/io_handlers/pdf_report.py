@@ -253,12 +253,6 @@ def _market_data_audit_section(audit_log: list[dict], styles) -> list:
             styles["body"],
         ))
         items.append(Spacer(1, 0.2 * cm))
-
-    items.append(Paragraph(
-        "⚠ yfinance proxy rates are indicative only. Not suitable for "
-        "production use without validation against an approved data source.",
-        styles["warning"],
-    ))
     return items
 
 
