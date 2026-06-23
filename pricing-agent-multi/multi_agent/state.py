@@ -15,47 +15,39 @@ class PricingState(TypedDict):
 
     # ── parsed instruments ───────────────────────────────────────────
     # List of dicts, one per instrument. Each dict has at minimum:
-    # {id, type, notional, fixed_rate, tenor_years, pay_fixed, ticker(optional)}
+    # {id, type, notional, fixed_rate, tenor_years, fixed_frequency,
+    #  floating_frequency, pay_fixed}
     instruments: list
 
     # ── market data ──────────────────────────────────────────────────
-    # Populated by the market_data node via yfinance.
-    # {curve_date, par_rates: {tenor: rate}, yfinance_audit_log: [...]}
+    # Populated by the parser node from the uploaded Excel file.
+    # {curve_date: str, par_rates: {tenor_str: rate_float}}
     market_data: dict
 
     # ── model selection ──────────────────────────────────────────────
-    proposed_models: dict          # {instrument_id: model_name}
-    confirmed_models: dict         # set after user confirmation
+    proposed_models: dict   # {instrument_id: model_name}
+    confirmed_models: dict  # set after user confirmation
 
     # ── library check ────────────────────────────────────────────────
-    missing_models: list           # model names not found in library
+    missing_models: list    # model names not found in pricing_lib/
 
     # ── builder ──────────────────────────────────────────────────────
-    build_jobs: list               # [{model_name, status, attempts, review_id}]
+    build_jobs: list        # [{model_name, status, attempts}]
     skipped_instruments: list
 
     # ── pricing ──────────────────────────────────────────────────────
-    pricing_results: dict          # {instrument_id: {npv, fixed_leg_pv, ...}}
-    greeks: dict                   # {instrument_id: {dv01, key_rate_durations}}
-    validation_log: list
+    pricing_results: dict   # {instrument_id: {npv, fixed_leg_pv, ...}}
+    greeks: dict            # {instrument_id: {dv01, key_rate_durations}}
+    validation_log: list    # [(instrument_id, [warning_str, ...])]
 
     # ── output ───────────────────────────────────────────────────────
-    reports_written: list          # paths of files written
-
-    # ── bloomberg market data ingestion (optional) ───────────────────
-    # Path to an analyst-supplied Excel file with market data (any layout).
-    # None if not provided — the ingestion node is a no-op in that case.
-    bloomberg_file_path: Optional[str]
-    # Normalised extraction result from the LLM ingestion node.
-    # Schema: {instrument_type_key: {...}} — see bloomberg_tools.py.
-    bloomberg_market_data: dict
+    reports_written: list   # paths of files written
 
     # ── control ──────────────────────────────────────────────────────
     error: Optional[str]
 
     # ── audit ────────────────────────────────────────────────────────
-    handoff_log: list              # [{node, timestamp, summary}]
-    token_usage: dict              # {node_name: {input, output, total}}
+    handoff_log: list       # [{node, timestamp, summary}]
 
     # ── LangGraph messages ───────────────────────────────────────────
     messages: Annotated[list, add_messages]
@@ -65,7 +57,6 @@ def initial_state(
     file_path: str,
     excel_output: str = "outputs/results.xlsx",
     pdf_output: str = "outputs/report.pdf",
-    bloomberg_file_path: str | None = None,
 ) -> PricingState:
     return PricingState(
         file_path=file_path,
@@ -82,10 +73,7 @@ def initial_state(
         greeks={},
         validation_log=[],
         reports_written=[],
-        bloomberg_file_path=bloomberg_file_path,
-        bloomberg_market_data={},
         error=None,
         handoff_log=[],
-        token_usage={},
         messages=[],
     )

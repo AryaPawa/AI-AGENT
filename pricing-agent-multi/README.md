@@ -1,160 +1,220 @@
-# IRS Pricing Agent — LangGraph Multi-Agent System
+# IRS Pricing Agent
 
-A derivatives pricing system built on LangGraph. Prices interest rate swaps (IRS), computes Greeks/sensitivities, fetches live market data via yfinance, and generates Excel + PDF reports.
-
----
-
-## Architecture
-
-```
-parser → market_data → [interrupt] → confirmation → library_check → (builder loop) → pricer → reporter
-```
-
-Implemented as a LangGraph `StateGraph`. Every node is a plain Python function `(state: PricingState) -> dict`. State flows through the graph; nodes return only the keys they modify.
-
-| Node | What it does | LLM? |
-|------|-------------|------|
-| `parser` | Reads Excel, classifies instruments, proposes models | No |
-| `market_data` | Fetches par rates from yfinance (or hardcoded fallback) | No |
-| `confirmation` | Human-in-the-loop pause — user approves proposed models | No |
-| `library_check` | Checks which models exist in `pricing_lib/` | No |
-| `builder` | Generates + sandbox-tests + reviews missing models | Yes — only for non-IRS |
-| `pricer` | Bootstraps curve, prices each IRS, DV01, key rate durations, validates | No |
-| `reporter` | Writes `results.xlsx` and `report.pdf` | No |
-
-The LLM only runs inside the Builder node's `generate_model_package` call. For IRS-only workloads all nodes are pure Python.
+A multi-agent derivatives pricing system built on LangGraph. Upload an Excel file with instrument definitions and market data — the system prices each IRS, computes Greeks, and writes Excel + PDF reports.
 
 ---
 
-## Prerequisites
+## How it works
 
-Install Python dependencies from `pricing-agent-multi/`:
+The pipeline is a LangGraph `StateGraph`. Nodes run in order; each one returns only the state keys it modifies.
+
+```
+parser → [interrupt] → confirmation → library_check → (builder loop) → pricer → reporter
+```
+
+| Node | What it does | Uses LLM? |
+|------|-------------|-----------|
+| `parser` | Reads the uploaded Excel file. Extracts instruments and market data (par rates). Proposes a pricing model for each instrument. | No |
+| `confirmation` | Pauses for human approval of proposed models. Execution resumes after the user confirms. | No |
+| `library_check` | Checks which proposed models exist in `pricing_lib/`. Queues missing ones for the builder. | No |
+| `builder` | For each missing model: generates Python code via LLM, runs sandbox tests, waits for human review, saves to `pricing_lib/generated/`. Loops until all models are built. | Yes — only for non-IRS instruments |
+| `pricer` | Bootstraps the discount curve. Prices each IRS, computes DV01 and key rate durations, validates results. | No |
+| `reporter` | Writes `outputs/results.xlsx`, `outputs/report.pdf`, and `outputs/ipv_validation_report.docx`. | No |
+
+The LLM is only used by the builder node. For IRS-only workloads (the default), the entire pipeline runs as pure Python.
+
+---
+
+## Setup
+
+### 1. Install dependencies
+
+From the `pricing-agent-multi/` directory:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Configure an LLM (first match wins):
+### 2. Set up Ollama (local LLM — only needed for non-IRS instruments)
 
-| Option | Env vars to set |
-|--------|----------------|
+Ollama runs a model locally. The builder uses it to generate pricing code for instrument types not already in `pricing_lib/`.
+
+**Install Ollama:**
+```bash
+# macOS
+brew install ollama
+
+# Linux
+curl -fsSL https://ollama.com/install.sh | sh
+```
+
+**Pull the default model:**
+```bash
+ollama pull qwen2.5-coder:7b
+```
+
+**Start the server:**
+```bash
+ollama serve
+```
+
+Ollama runs at `http://localhost:11434` by default. Override with env vars:
+
+```bash
+OLLAMA_MODEL=codellama:13b          # use a different model
+OLLAMA_BASE_URL=http://my-host:11434  # use a remote server
+```
+
+### 3. LLM priority (first configured wins)
+
+| Option | Env vars |
+|--------|----------|
 | Azure OpenAI | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY` |
 | OpenAI | `OPENAI_API_KEY` |
-| Ollama (local) | none — defaults to `qwen2.5-coder:7b` at `localhost:11434` |
+| Ollama (local) | none — auto-detected at `localhost:11434` |
 
-The LLM is only needed for the Builder node. IRS-only runs work without any LLM configured.
+Copy `.env.example` to `.env` and fill in what you have. If you're only pricing IRS instruments, you can skip LLM setup entirely.
 
 ---
 
 ## Running
 
-From the `pricing-agent-multi/` directory:
-
 ```bash
-# With hardcoded test curve (reproducible ground truth)
-FORCE_FALLBACK_CURVE=1 python -m multi_agent.run tests/fixtures/sample_irs.xlsx
-
-# With live yfinance rates
+# From pricing-agent-multi/
 python -m multi_agent.run tests/fixtures/sample_irs.xlsx
 ```
 
 The pipeline will:
-1. Parse your file and display the proposed pricing models
-2. Pause for confirmation — press Enter to approve
-3. Fetch market data, price all IRS instruments, compute Greeks
-4. Write `outputs/results.xlsx` and `outputs/report.pdf`
+1. Parse the file and print the proposed pricing models
+2. Pause and ask for confirmation — press Enter to approve
+3. Price all IRS instruments and compute Greeks
+4. Write reports to `outputs/`
+
+---
+
+## Input file format
+
+The input must be an `.xlsx` file with two sheets.
+
+**`Instruments` sheet** — one row per instrument:
+
+| Column | Type | Example |
+|--------|------|---------|
+| `id` | string | `IRS-001` |
+| `type` | string | `IRS` |
+| `notional` | float | `10000000` |
+| `fixed_rate` | decimal | `0.035` |
+| `tenor_years` | float | `5.0` |
+| `fixed_frequency` | int (payments/year) | `2` |
+| `floating_frequency` | int (payments/year) | `4` |
+| `pay_fixed` | bool | `TRUE` |
+
+**`MarketData` sheet** — one row per curve pillar:
+
+| Column | Type | Example |
+|--------|------|---------|
+| `tenor_years` | float | `5.0` |
+| `par_rate` | decimal | `0.039` |
+
+See `tests/fixtures/sample_irs.xlsx` for a working example (2 instruments, 6-point curve).
 
 ---
 
 ## Ground truth
 
-These NPVs must match exactly when running with `FORCE_FALLBACK_CURVE=1`:
+When running with `tests/fixtures/sample_irs.xlsx`, you should get:
 
 | Instrument | NPV | DV01 |
 |-----------|-----|------|
 | IRS-001: $10M, 3.5% fixed, 5Y, pay-fixed | +$179,356.48 | $4,435.92 |
 | IRS-002: $5M, 4.0% fixed, 3Y, receive-fixed | −$13,944.66 | −$1,391.89 |
 
----
-
-## Input file format
-
-Two sheets required in `.xlsx`:
-
-**`Instruments` sheet** — columns:
-`id`, `type`, `notional`, `fixed_rate`, `tenor_years`, `fixed_frequency`, `floating_frequency`, `pay_fixed`
-
-**`MarketData` sheet** — columns:
-`tenor_years`, `par_rate`
-
-See `tests/fixtures/sample_irs.xlsx` for an example (2 IRS instruments, 6-point curve).
+If these numbers change, something in `pricing_lib/` has been broken.
 
 ---
 
-## Market data
-
-Live mode fetches Treasury yields from yfinance as swap rate proxies:
-
-| Tenor | Ticker | Note |
-|-------|--------|------|
-| 1Y | `^IRX` | 13-week T-bill proxy |
-| 2Y, 3Y, 5Y | `^FVX` | 5Y Treasury — same rate for all three tenors |
-| 7Y, 10Y | `^TNX` | 10Y Treasury — same rate for both |
-
-These are indicative only — the 2Y/3Y/5Y segment will be flat. Not suitable for production without a real swap rate feed. The PDF audit section logs every ticker fetched, the raw value, and the proxy note.
-
-Set `FORCE_FALLBACK_CURVE=1` to skip yfinance and use hardcoded rates (useful for testing).
-
----
-
-## Outputs
-
-| File | Description |
-|------|-------------|
-| `outputs/results.xlsx` | Summary, Cashflows, and Curve sheets |
-| `outputs/report.pdf` | Per-instrument tables, Greeks, validation status, and market data audit section |
-
----
-
-## Repo layout
+## File map
 
 ```
 pricing-agent-multi/
 ├── multi_agent/
-│   ├── graph.py              ← StateGraph definition + routing functions
-│   ├── state.py              ← PricingState TypedDict + initial_state()
-│   ├── llm.py                ← LLM client (Azure → OpenAI → Ollama)
-│   ├── run.py                ← CLI entry point
-│   ├── nodes/
-│   │   ├── parser.py
-│   │   ├── market_data.py
-│   │   ├── confirmation.py
-│   │   ├── library_check.py
-│   │   ├── builder.py
-│   │   ├── pricer.py
-│   │   └── reporter.py
-│   └── tools/
-│       ├── parser_tools.py
-│       ├── pricer_tools.py
-│       ├── reporter_tools.py
-│       └── builder_tools.py
-├── pricing_lib/               ← Pure math library (DO NOT MODIFY)
-├── io_handlers/               ← File I/O
+│   ├── run.py          ← CLI entry point. Start here.
+│   ├── graph.py        ← Pipeline wiring — nodes, edges, routing functions.
+│   ├── state.py        ← PricingState TypedDict. Defines every field in shared state.
+│   ├── llm.py          ← LLM client. Returns whichever backend is configured.
+│   ├── prompts.py      ← System prompts for all agents, in one place.
+│   ├── parser.py       ← Parser node + tools. Reads the uploaded file.
+│   ├── pipeline.py     ← Confirmation and library_check nodes.
+│   ├── pricer.py       ← Pricer node + tools. Curve bootstrap, pricing, Greeks.
+│   ├── reporter.py     ← Reporter node + tools. Writes all output files.
+│   └── builder.py      ← Builder node + tools. LLM code generation for new models.
+│
+├── pricing_lib/        ← Pure math. Do not modify.
+│   ├── curves.py       ← Curve class, bootstrap_yield_curve()
+│   ├── pricers.py      ← price_irs()
+│   ├── greeks.py       ← compute_dv01(), compute_key_rate_durations()
+│   ├── validation.py   ← validate_irs_result() — 5 sanity checks
+│   └── conventions.py  ← Day-count helpers
+│
+├── io_handlers/        ← File I/O. Modify pdf_report.py to change report layout.
+│   ├── excel_reader.py ← Reads the input .xlsx file
+│   ├── excel_writer.py ← Writes results.xlsx
+│   ├── pdf_report.py   ← Generates report.pdf
+│   └── ipv_report.py   ← Generates ipv_validation_report.docx
+│
 ├── tests/fixtures/
-│   └── sample_irs.xlsx
-├── outputs/
-└── archive/
-    └── pre_langgraph_migration/  ← old custom orchestration layer
+│   └── sample_irs.xlsx ← Test input file
+└── outputs/            ← Generated reports land here
+```
+
+**When working on a node:** open its file (e.g. `pricer.py`). The node function, tools, and any module-level state are all in that one file.
+
+**When changing report layout:** edit `io_handlers/pdf_report.py` or `io_handlers/excel_writer.py`.
+
+**When changing what gets passed between nodes:** edit `multi_agent/state.py`.
+
+---
+
+## Coding conventions
+
+**Each pipeline stage is one file.** Node function, tools, and module-level state live together. You should not need to jump between files to understand what a node does.
+
+**Nodes call tools directly.** Parser, pricer, and reporter have fixed execution orders, so there is no LLM react loop. The node function calls its tools in sequence and returns the result. Only the builder uses an LLM.
+
+**Nodes return only what they change.** A node returns a dict with the state keys it modified. LangGraph merges this into the shared state — you do not return the full state.
+
+**No silent failures.** Nodes return `{"error": "..."}` on failure. They do not raise into the graph. The routing functions in `graph.py` check for the `error` key and route to `END` if set.
+
+**Module-level state for large objects.** `_pricer_state` in `pricer.py` and `_reporter_state` in `reporter.py` hold the live `Curve` object between tool calls within a node run (it cannot be serialised into LangGraph state). Both are reset at the start of each node run — see `reset_pricer_state()` and `set_reporter_state()`.
+
+**`pricing_lib/` is read-only.** The math library is pure Python with no side effects. Do not modify it. If you think you need to change it, discuss first.
+
+**Type hints on every function.** All function signatures should have type hints. Use `dict` with inline comments for shape (e.g. `# {id, type, notional, ...}`) rather than TypedDict for internal tool return values.
+
+**Tool docstrings are load-bearing.** The docstring on each `@tool` function is what the LLM reads when deciding which tool to call. Keep them precise: describe inputs, outputs, and call order.
+
+---
+
+## Checkpointing
+
+Jobs are checkpointed to `pricing_jobs.db` (SQLite) keyed by `thread_id`. Pass `':memory:'` to `build_graph()` for in-process testing without writing to disk:
+
+```python
+from multi_agent.graph import build_graph
+graph = build_graph(db_path=":memory:")
 ```
 
 ---
 
-## Design notes
+## Builder — how new models get added
 
-**Deterministic nodes call tools directly.** Parser, pricer, and reporter have fixed execution orders — no LLM reasoning needed. `create_react_agent` is intentionally not used for these nodes; direct tool calls are simpler, faster, and work with any LLM backend.
+When a non-IRS instrument appears in the input file and no matching model exists in `pricing_lib/`:
 
-**Module-level state.** `_pricer_state` and `_reporter_state` hold the live `Curve` object between tool calls within a node run (it can't be serialised into graph state). Both are reset at the start of each node.
+1. `library_check_node` detects it as missing and adds it to `state["missing_models"]`
+2. `builder_node` picks the first missing model and asks the LLM to generate Python code + unit tests + a math summary
+3. The code is run through `pytest` in a sandboxed subprocess (3 attempts max)
+4. If tests pass, a human review is requested via HTTP on port 8765 (or file drop in `review_queue/`)
+5. On approval, the code is saved to `pricing_lib/generated/{model_name}.py` and the registry is updated
+6. The graph loops back to `library_check` — this repeats until all missing models are built
 
-**Checkpointing.** SQLite via `langgraph-checkpoint-sqlite`, keyed by `thread_id`. Pass `':memory:'` to `build_graph()` for in-process testing.
-
-**Human-in-the-loop.** `interrupt_before=["confirmation"]` pauses execution before the confirmation node. The caller injects `confirmed_models` via `graph.update_state()` and resumes with `graph.stream(None, config)`.
+IRS instruments always skip this loop because `single_curve_irs` ships in `pricing_lib/`.

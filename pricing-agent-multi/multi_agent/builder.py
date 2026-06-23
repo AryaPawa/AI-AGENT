@@ -1,16 +1,21 @@
-"""Tools for the Builder specialist agent.
+"""Builder node — generates, tests, and gets human review for a missing pricing model.
 
-Implements four stages: generate → sandbox test → human review → save to library.
-All functions are pure Python (no LLM tool-call wiring needed for the Builder's
-deterministic run_build() loop). JSON schemas are provided for completeness and
-potential future LLM-driven orchestration.
+Handles one model per invocation. The graph loops back to library_check after each
+build, so the builder is re-entered until no missing models remain.
 
-Module-level state:
-    _review_results: shared dict written by the HTTP review thread, read by poll loop.
+Build lifecycle per model:
+  1. generate_model_package  — LLM writes Python code + tests + math summary
+  2. run_sandbox_test        — pytest in isolated subprocess (up to MAX_SELF_TEST_ATTEMPTS)
+  3. request_human_review    — blocks until approved/rejected via HTTP or file poll
+  4. save_to_library         — writes to pricing_lib/generated/ and updates registry.json
+
+If any stage exhausts its retries, escalate_to_human() is called and the model is
+skipped (instruments that need it are added to skipped_instruments).
 """
 
 from __future__ import annotations
 
+import datetime
 import fcntl
 import json
 import logging
@@ -21,25 +26,29 @@ import tempfile
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime as _dt
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 from langchain_core.tools import tool
 
+from multi_agent.state import PricingState
+
 _log = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
+MAX_SELF_TEST_ATTEMPTS = 3   # LLM retries before escalating to human
+MAX_REVIEW_ATTEMPTS    = 3   # Human rejections before escalating
+
+
+# ── Internal helpers ──────────────────────────────────────────────────────────
 
 def _project_root() -> str:
     """Return the pricing-agent-multi project root (3 levels up from this file)."""
-    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _read_pricers_context() -> str:
-    """Read pricing_lib/pricers.py for LLM context (truncated to first 80 lines)."""
+    """Read pricing_lib/pricers.py for LLM context (first 80 lines only)."""
     path = os.path.join(_project_root(), "pricing_lib", "pricers.py")
     try:
         with open(path) as f:
@@ -70,19 +79,15 @@ def _parse_json_response(content: str, model_name: str) -> dict:
             pass
         return None
 
-    # Try fenced blocks first
-    fenced = re.findall(r"```(?:json)?\s*(.*?)```", content, re.DOTALL)
-    for block in fenced:
+    for block in re.findall(r"```(?:json)?\s*(.*?)```", content, re.DOTALL):
         result = _try(block)
         if result:
             return result
 
-    # Try full content
     result = _try(content)
     if result:
         return result
 
-    # Try finding outermost { … }
     try:
         start = content.index("{")
         end = content.rindex("}") + 1
@@ -92,19 +97,21 @@ def _parse_json_response(content: str, model_name: str) -> dict:
     except ValueError:
         pass
 
-    _log.warning("[builder_tools] Could not parse JSON from LLM response for %s", model_name)
+    _log.warning("[builder] Could not parse JSON from LLM response for %s", model_name)
     return {
         "error": "Failed to parse model package from LLM response",
-        "function_code": f"# Auto-generation failed for {model_name}\ndef {model_name}(**kwargs) -> dict:\n    raise NotImplementedError('{model_name} not yet implemented')\n",
+        "function_code": (
+            f"# Auto-generation failed for {model_name}\n"
+            f"def {model_name}(**kwargs) -> dict:\n"
+            f"    raise NotImplementedError('{model_name} not yet implemented')\n"
+        ),
         "unit_tests": f"# Tests could not be generated for {model_name}\n",
         "math_summary": "Code generation failed — response did not contain valid JSON.",
         "raw_response": content[:500],
     }
 
 
-# ---------------------------------------------------------------------------
-# Tool implementations
-# ---------------------------------------------------------------------------
+# ── Tools ─────────────────────────────────────────────────────────────────────
 
 @tool
 def generate_model_package(
@@ -116,9 +123,7 @@ def generate_model_package(
 ) -> dict:
     """Generate Python pricing model code, unit tests, and a math summary via LLM.
 
-    Calls the local Ollama model with a carefully engineered prompt. Retries are
-    handled by the caller (BuilderAgent.run_build); this function makes exactly
-    one LLM call per invocation.
+    Makes exactly one LLM call per invocation. Retries are handled by builder_node.
 
     Args:
         model_name: Snake-case model identifier (e.g. "black_scholes_equity").
@@ -127,10 +132,10 @@ def generate_model_package(
         prior_failure: Pytest output from the previous failed self-test, if any.
         rejection_reason: Reviewer rejection feedback from the previous attempt.
 
-    Returns:
-        dict with "function_code", "unit_tests", "math_summary"; or "error" key on failure.
+    Returns dict with "function_code", "unit_tests", "math_summary"; or "error" on failure.
     """
-    from multi_agent.ollama_client import OllamaClient
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from multi_agent.llm import get_llm
 
     system_prompt = f"""You are a quantitative finance engineer generating Python pricing model code
 for a professional derivatives pricing library.
@@ -168,22 +173,14 @@ Return ONLY a valid JSON object — no prose before or after — with exactly th
         user_parts += ["", f"REVIEWER REJECTION REASON — address this in the new version:\n{rejection_reason[:800]}"]
 
     user_message = "\n".join(user_parts)
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_message},
-    ]
 
     try:
-        from langchain_core.messages import SystemMessage, HumanMessage as LCHumanMessage
-        from multi_agent.llm import get_llm
         llm = get_llm()
-        lc_messages = [
+        response = llm.invoke([
             SystemMessage(content=system_prompt),
-            LCHumanMessage(content=user_message),
-        ]
-        response = llm.invoke(lc_messages)
-        content = response.content
-        return _parse_json_response(content, model_name)
+            HumanMessage(content=user_message),
+        ])
+        return _parse_json_response(response.content, model_name)
     except Exception as e:
         return {"error": f"generate_model_package LLM call failed: {e}"}
 
@@ -196,9 +193,8 @@ def run_sandbox_test(
 ) -> dict:
     """Run unit tests in a sandboxed subprocess with a 30-second timeout.
 
-    Writes function_code as both tmp_model.py and (if model_name is given) as
-    pricing_lib/generated/{model_name}.py inside a temp directory, then runs
-    pytest. The temp directory is always cleaned up in the finally block.
+    Writes function_code to a temp directory, then runs pytest. The temp directory
+    is always cleaned up in the finally block.
 
     Args:
         function_code: Complete Python source for the model function.
@@ -206,20 +202,16 @@ def run_sandbox_test(
         model_name: If provided, sets up the pricing_lib.generated.{model_name}
                     import path that generated tests expect.
 
-    Returns:
-        dict with "passed" (bool), "output" (str), "error" (str).
+    Returns dict with "passed" (bool), "output" (str), "error" (str).
     """
     sandbox_id = uuid.uuid4().hex[:8]
     temp_dir = os.path.join(tempfile.gettempdir(), f"pricing_sandbox_{sandbox_id}")
 
     try:
         os.makedirs(temp_dir, exist_ok=True)
-
-        # Always write as tmp_model.py so simple test cases work
         with open(os.path.join(temp_dir, "tmp_model.py"), "w") as f:
             f.write(function_code)
 
-        # Set up pricing_lib.generated.{model_name} import path for real tests
         if model_name:
             gen_dir = os.path.join(temp_dir, "pricing_lib", "generated")
             os.makedirs(gen_dir, exist_ok=True)
@@ -235,27 +227,17 @@ def run_sandbox_test(
         with open(test_path, "w") as f:
             f.write(unit_tests)
 
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "PYTHONPATH": temp_dir,
-        }
-
         proc = subprocess.run(
             ["python", "-m", "pytest", test_path, "-v", "--tb=short", "-q"],
             capture_output=True,
             text=True,
             timeout=30,
-            env=env,
+            env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": temp_dir},
             cwd=temp_dir,
         )
-
         output = proc.stdout + proc.stderr
         passed = proc.returncode == 0
-        return {
-            "passed": passed,
-            "output": output,
-            "error": proc.stderr if not passed else "",
-        }
+        return {"passed": passed, "output": output, "error": proc.stderr if not passed else ""}
 
     except subprocess.TimeoutExpired:
         return {"passed": False, "output": "", "error": "Test timed out after 30 seconds"}
@@ -275,11 +257,11 @@ def request_human_review(
     review_dir: str | None = None,
     http_port: int = 8765,
 ) -> dict:
-    """Write a review request file, start an HTTP listener, and block until decided.
+    """Write a review request file and block until a human approves or rejects.
 
-    Starts a background HTTP thread on port 8765. If the port is in use, falls
-    back to file-polling only (create {filename}_decision.json with {"decision":
-    "approved"} or {"decision": "rejected", "reason": "..."}).
+    Starts a background HTTP thread on port 8765. Falls back to file-polling if
+    the port is already in use (write {filename}_decision.json with
+    {"decision": "approved"} or {"decision": "rejected", "reason": "..."}).
 
     Polls every 5 seconds with a 48-hour timeout.
 
@@ -292,11 +274,10 @@ def request_human_review(
         review_dir: Directory for review files (default: project_root/review_queue).
         http_port: Port for the HTTP review listener.
 
-    Returns:
-        dict with "review_id", "decision" ("approved"/"rejected"), "reason" (str).
+    Returns dict with "review_id", "decision" ("approved"/"rejected"), "reason" (str).
     """
     review_id = str(uuid.uuid4())
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = _dt.now().strftime("%Y%m%d_%H%M%S")
     filename = f"{model_name}_{timestamp}.json"
 
     if review_dir is None:
@@ -304,17 +285,16 @@ def request_human_review(
     os.makedirs(review_dir, exist_ok=True)
 
     review_path = os.path.join(review_dir, filename)
-    review_data = {
-        "review_id": review_id,
-        "model_name": model_name,
-        "function_code": function_code,
-        "unit_tests": unit_tests,
-        "math_summary": math_summary,
-        "test_output": test_output,
-        "created_at": datetime.now().isoformat(),
-    }
     with open(review_path, "w") as f:
-        json.dump(review_data, f, indent=2)
+        json.dump({
+            "review_id":    review_id,
+            "model_name":   model_name,
+            "function_code": function_code,
+            "unit_tests":   unit_tests,
+            "math_summary": math_summary,
+            "test_output":  test_output,
+            "created_at":   _dt.now().isoformat(),
+        }, f, indent=2)
 
     decision_event = threading.Event()
     review_result: dict[str, Any] = {"decision": None, "reason": ""}
@@ -343,18 +323,15 @@ def request_human_review(
             self.end_headers()
             self.wfile.write(msg.encode())
 
-        def log_message(self, fmt: str, *args: Any) -> None:  # suppress default logging
-            pass
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass  # suppress default HTTP logging
 
     server: HTTPServer | None = None
     try:
         server = HTTPServer(("", http_port), _ReviewHandler)
-        t = threading.Thread(target=server.serve_forever, daemon=True)
-        t.start()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
     except OSError:
-        _log.warning(
-            "[builder_tools] Port %d in use — falling back to file-poll for review", http_port
-        )
+        _log.warning("[builder] Port %d in use — falling back to file-poll for review", http_port)
 
     border = "═" * 50
     print(f"\n{border}")
@@ -367,10 +344,9 @@ def request_human_review(
     print('            Body: {"reason": "your feedback here"}')
     print(f"{border}\n")
 
-    # File-poll fallback path (written by reviewer instead of HTTP POST)
     decision_file = review_path.replace(".json", "_decision.json")
     start = time.time()
-    timeout = 48 * 3600
+    timeout = 48 * 3600  # 48-hour window for human review
 
     while True:
         if decision_event.wait(timeout=5):
@@ -380,7 +356,7 @@ def request_human_review(
                 with open(decision_file) as f:
                     data = json.load(f)
                 review_result["decision"] = data.get("decision", "rejected")
-                review_result["reason"] = data.get("reason", "")
+                review_result["reason"]   = data.get("reason", "")
                 break
             except Exception:
                 pass
@@ -392,8 +368,8 @@ def request_human_review(
 
     return {
         "review_id": review_id,
-        "decision": review_result["decision"],
-        "reason": review_result["reason"],
+        "decision":  review_result["decision"],
+        "reason":    review_result["reason"],
     }
 
 
@@ -412,8 +388,7 @@ def save_to_library(
         function_code: Approved Python source.
         review_id: Review ID to record in the registry.
 
-    Returns:
-        dict with "status", "model_name", "file_path".
+    Returns dict with "status", "model_name", "file_path".
     """
     gen_dir = os.path.join(_project_root(), "pricing_lib", "generated")
     os.makedirs(gen_dir, exist_ok=True)
@@ -425,7 +400,7 @@ def save_to_library(
     model_path = os.path.join(gen_dir, f"{model_name}.py")
     with open(model_path, "w") as f:
         f.write(function_code)
-    _log.info("[builder_tools] Saved %s → %s", model_name, model_path)
+    _log.info("[builder] Saved %s → %s", model_name, model_path)
 
     registry_path = os.path.join(gen_dir, "registry.json")
     with open(registry_path, "a+") as f:
@@ -436,10 +411,10 @@ def save_to_library(
             registry: list[dict] = json.loads(raw) if raw else []
             registry = [e for e in registry if e.get("model_name") != model_name]
             registry.append({
-                "model_name": model_name,
-                "approved_at": datetime.now().isoformat(),
-                "review_id": review_id or str(uuid.uuid4()),
-                "file_path": model_path,
+                "model_name":  model_name,
+                "approved_at": _dt.now().isoformat(),
+                "review_id":   review_id or str(uuid.uuid4()),
+                "file_path":   model_path,
             })
             f.seek(0)
             f.truncate()
@@ -458,19 +433,18 @@ def escalate_to_human(reason: str, model_name: str = "unknown") -> dict:
         reason: Description of why escalation is needed.
         model_name: Name of the model that failed.
 
-    Returns:
-        dict with "status", "model_name", "path".
+    Returns dict with "status", "model_name", "path".
     """
     esc_dir = os.path.join(_project_root(), "escalations")
     os.makedirs(esc_dir, exist_ok=True)
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = _dt.now().strftime("%Y%m%d_%H%M%S")
     esc_path = os.path.join(esc_dir, f"{model_name}_{timestamp}.json")
     with open(esc_path, "w") as f:
         json.dump({
-            "model_name": model_name,
-            "reason": reason,
-            "escalated_at": datetime.now().isoformat(),
+            "model_name":   model_name,
+            "reason":       reason,
+            "escalated_at": _dt.now().isoformat(),
         }, f, indent=2)
 
     print(f"\n{'!' * 50}")
@@ -479,147 +453,124 @@ def escalate_to_human(reason: str, model_name: str = "unknown") -> dict:
     print(f"Written : {esc_path}")
     print(f"{'!' * 50}\n")
 
-    _log.error("[builder_tools] Escalated %s: %s", model_name, reason)
+    _log.error("[builder] Escalated %s: %s", model_name, reason)
     return {"status": "escalated", "model_name": model_name, "path": esc_path}
 
 
-# Models shipped with the base library — no build needed.
-_BUILT_IN_MODELS: frozenset[str] = frozenset({
-    "single_curve_irs",
-    "bootstrap_yield_curve",
-})
+# ── Node ──────────────────────────────────────────────────────────────────────
+
+def builder_node(state: PricingState) -> dict:
+    """Build one missing model per invocation. Graph loops back until all are built."""
+    if not state.get("missing_models"):
+        return {}
+
+    model_name = state["missing_models"][0]
+    instrument = _find_instrument_for_model(
+        state["instruments"], state["proposed_models"], model_name
+    )
+
+    # Phase 1: generate + self-test (up to MAX_SELF_TEST_ATTEMPTS)
+    self_test_attempts = 0
+    last_failure: str | None = None
+    pkg: dict = {}
+
+    while self_test_attempts < MAX_SELF_TEST_ATTEMPTS:
+        pkg = generate_model_package.invoke({
+            "model_name":      model_name,
+            "instrument_type": instrument.get("type", "UNKNOWN"),
+            "description":     f"Pricing model for {instrument.get('type', 'UNKNOWN')}",
+            "prior_failure":   last_failure,
+        })
+        if "error" in pkg:
+            return _skip_model(state, model_name, f"generation_failed: {pkg['error']}")
+
+        test_result = run_sandbox_test.invoke({
+            "function_code": pkg["function_code"],
+            "unit_tests":    pkg["unit_tests"],
+            "model_name":    model_name,
+        })
+        if test_result.get("passed"):
+            break
+        self_test_attempts += 1
+        last_failure = test_result.get("output", "")
+    else:
+        # else clause: loop completed without break → all attempts failed
+        escalate_to_human.invoke({
+            "reason":     f"{model_name} failed self-test {MAX_SELF_TEST_ATTEMPTS} times",
+            "model_name": model_name,
+        })
+        return _skip_model(state, model_name, "self_test_failed")
+
+    # Phase 2: human review (up to MAX_REVIEW_ATTEMPTS)
+    review_attempts = 0
+    while review_attempts < MAX_REVIEW_ATTEMPTS:
+        review = request_human_review.invoke({
+            "model_name":    model_name,
+            "function_code": pkg["function_code"],
+            "unit_tests":    pkg["unit_tests"],
+            "math_summary":  pkg.get("math_summary", ""),
+            "test_output":   test_result.get("output", ""),
+        })
+        if review.get("approved") or review.get("decision") == "approved":
+            save_to_library.invoke({
+                "model_name":    model_name,
+                "function_code": pkg["function_code"],
+                "review_id":     review.get("review_id", ""),
+            })
+            break
+        review_attempts += 1
+        last_failure = f"Reviewer rejected: {review.get('reason', '')}"
+        pkg = generate_model_package.invoke({
+            "model_name":       model_name,
+            "instrument_type":  instrument.get("type", "UNKNOWN"),
+            "description":      f"Pricing model for {instrument.get('type', 'UNKNOWN')}",
+            "prior_failure":    last_failure,
+        })
+    else:
+        # else clause: loop completed without break → all review attempts rejected
+        escalate_to_human.invoke({
+            "reason":     f"{model_name} rejected by reviewer {MAX_REVIEW_ATTEMPTS} times",
+            "model_name": model_name,
+        })
+        return _skip_model(state, model_name, "review_rejected")
+
+    updated_missing = [m for m in state["missing_models"] if m != model_name]
+    return {
+        "missing_models": updated_missing,
+        "build_jobs": state["build_jobs"] + [{
+            "model_name": model_name,
+            "status":     "approved",
+            "attempts":   self_test_attempts + 1,
+        }],
+        "handoff_log": state["handoff_log"] + [{
+            "node":      "builder",
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "summary":   f"Built and approved {model_name}",
+        }],
+    }
 
 
-def check_library(model_name: str) -> bool:
-    """Return True if model_name exists in the built-in or generated library.
-
-    Checks (in order):
-    1. Hard-coded set of models shipped in pricing_lib/
-    2. registry.json in pricing_lib/generated/
-    3. pricing_lib/generated/{model_name}.py on disk
-    4. pricing_lib/{model_name}.py on disk
-
-    Args:
-        model_name: Model identifier to look up.
-
-    Returns:
-        True if the model is available, False if the Builder should generate it.
-    """
-    if model_name in _BUILT_IN_MODELS:
-        return True
-
-    root = _project_root()
-
-    registry_path = os.path.join(root, "pricing_lib", "generated", "registry.json")
-    if os.path.exists(registry_path):
-        try:
-            with open(registry_path) as f:
-                registry = json.load(f)
-            if any(e.get("model_name") == model_name for e in registry):
-                return True
-        except (json.JSONDecodeError, OSError):
-            pass
-
-    gen_path = os.path.join(root, "pricing_lib", "generated", f"{model_name}.py")
-    if os.path.exists(gen_path):
-        return True
-
-    lib_path = os.path.join(root, "pricing_lib", f"{model_name}.py")
-    if os.path.exists(lib_path):
-        return True
-
-    return False
+def _find_instrument_for_model(
+    instruments: list[dict], proposed_models: dict[str, str], model_name: str
+) -> dict:
+    for inst in instruments:
+        if proposed_models.get(inst["id"]) == model_name:
+            return inst
+    return {"type": "UNKNOWN", "id": "unknown"}
 
 
-# ---------------------------------------------------------------------------
-# JSON schemas for Ollama (used if BuilderAgent is ever run in LLM-loop mode)
-# ---------------------------------------------------------------------------
-
-BUILDER_TOOL_SCHEMAS: list[dict] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "generate_model_package",
-            "description": (
-                "Generate Python pricing model code, unit tests, and a math summary for a missing model. "
-                "Pass prior_failure and rejection_reason when retrying."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "model_name": {"type": "string"},
-                    "instrument_type": {"type": "string"},
-                    "description": {"type": "string"},
-                    "prior_failure": {"type": "string", "description": "Pytest output from previous failed run."},
-                    "rejection_reason": {"type": "string", "description": "Reviewer feedback from prior rejection."},
-                },
-                "required": ["model_name", "instrument_type", "description"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "run_sandbox_test",
-            "description": "Run pytest on generated code in an isolated subprocess. Returns passed/output/error.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "function_code": {"type": "string"},
-                    "unit_tests": {"type": "string"},
-                    "model_name": {"type": "string", "description": "Used to set up pricing_lib.generated import path."},
-                },
-                "required": ["function_code", "unit_tests"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "request_human_review",
-            "description": "Write review request to disk and block until a human approves or rejects via HTTP.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "model_name": {"type": "string"},
-                    "function_code": {"type": "string"},
-                    "unit_tests": {"type": "string"},
-                    "math_summary": {"type": "string"},
-                    "test_output": {"type": "string"},
-                },
-                "required": ["model_name", "function_code", "unit_tests", "math_summary", "test_output"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "save_to_library",
-            "description": "Save approved model code to pricing_lib/generated/ and register it.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "model_name": {"type": "string"},
-                    "function_code": {"type": "string"},
-                    "review_id": {"type": "string"},
-                },
-                "required": ["model_name", "function_code"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "escalate_to_human",
-            "description": "Write an escalation record when automated attempts are exhausted.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "reason": {"type": "string"},
-                    "model_name": {"type": "string"},
-                },
-                "required": ["reason"],
-            },
-        },
-    },
-]
+def _skip_model(state: PricingState, model_name: str, reason: str) -> dict:
+    affected = [
+        i["id"] for i in state["instruments"]
+        if state["proposed_models"].get(i["id"]) == model_name
+    ]
+    return {
+        "missing_models":      [m for m in state["missing_models"] if m != model_name],
+        "skipped_instruments": state["skipped_instruments"] + affected,
+        "build_jobs": state["build_jobs"] + [{"model_name": model_name, "status": reason}],
+        "handoff_log": state["handoff_log"] + [{
+            "node":      "builder",
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "summary":   f"Skipped {model_name}: {reason}",
+        }],
+    }

@@ -37,7 +37,6 @@ def generate_pdf_report(
     warnings_list: list[list[str]],
     curve,
     skipped_instruments: list[dict] | None = None,
-    yfinance_audit_log: list[dict] | None = None,
 ) -> str:
     """Generate a PDF pricing report.
 
@@ -49,7 +48,6 @@ def generate_pdf_report(
         warnings_list: List of validation warning lists, parallel.
         curve: Bootstrapped Curve object.
         skipped_instruments: Instruments present in the input file but not priced.
-        yfinance_audit_log: List of audit dicts from market_data_node.
 
     Returns:
         output_path string.
@@ -87,9 +85,6 @@ def generate_pdf_report(
 
     # --- Curve summary ---
     story.extend(_curve_section(curve, styles))
-
-    # --- yfinance market data audit ---
-    story.extend(_market_data_audit_section(yfinance_audit_log or [], styles))
 
     doc.build(story)
     return output_path
@@ -186,73 +181,6 @@ def _instrument_section(inst: dict, res: dict, gk: dict, warns: list[str], style
         items.append(Paragraph("Validation: All checks passed.", styles["ok"]))
 
     items.append(Spacer(1, 0.4 * cm))
-    return items
-
-
-def _market_data_audit_section(audit_log: list[dict], styles) -> list:
-    items: list = [Spacer(1, 0.5 * cm)]
-    items.append(Paragraph("Market Data — yfinance", styles["h2"]))
-    items.append(Spacer(1, 0.1 * cm))
-
-    # Find any entry with a fetch_timestamp for the header
-    fetch_ts = ""
-    curve_date = ""
-    for entry in audit_log:
-        if entry.get("fetch_timestamp"):
-            fetch_ts = entry["fetch_timestamp"][:16].replace("T", " ") + " UTC"
-        if entry.get("source") == "fallback" and not curve_date:
-            curve_date = ""
-
-    # Try to extract curve_date from a rate entry
-    rate_entries = [e for e in audit_log if e.get("tenor")]
-    if rate_entries and rate_entries[0].get("fetch_timestamp"):
-        curve_date = rate_entries[0]["fetch_timestamp"][:10]
-
-    if curve_date or fetch_ts:
-        header_parts = []
-        if curve_date:
-            header_parts.append(f"Curve date: {curve_date}")
-        if fetch_ts:
-            header_parts.append(f"Fetched at: {fetch_ts}")
-        items.append(Paragraph("  |  ".join(header_parts), styles["body"]))
-        items.append(Spacer(1, 0.2 * cm))
-
-    if rate_entries:
-        table_data = [["Tenor", "Ticker", "Rate used", "Source", "Note"]]
-        for entry in rate_entries:
-            rate_val = entry.get("converted_value")
-            rate_str = f"{rate_val:.2%}" if isinstance(rate_val, float) else "—"
-            table_data.append([
-                entry.get("tenor", "—"),
-                entry.get("ticker", "—"),
-                rate_str,
-                entry.get("source", "—"),
-                entry.get("proxy_note", "")[:60],
-            ])
-        # Use wider column widths for the note column
-        col_widths = [1.2 * cm, 1.8 * cm, 2.0 * cm, 2.0 * cm, (_PAGE_W - 2 * _MARGIN - 7.0 * cm)]
-        t = Table(table_data, colWidths=col_widths)
-        t.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), _NAVY),
-            ("TEXTCOLOR", (0, 0), (-1, 0), _WHITE),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, -1), 8),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [_WHITE, _LIGHT_BLUE]),
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("TOPPADDING", (0, 0), (-1, -1), 3),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-        ]))
-        items.append(t)
-        items.append(Spacer(1, 0.3 * cm))
-    elif audit_log:
-        # Fallback-only entry
-        entry = audit_log[0]
-        items.append(Paragraph(
-            f"Source: {entry.get('source', '—')}  —  {entry.get('proxy_note', '')}",
-            styles["body"],
-        ))
-        items.append(Spacer(1, 0.2 * cm))
     return items
 
 
